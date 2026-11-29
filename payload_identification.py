@@ -18,6 +18,7 @@ class GripperPayload:
     torque_rms_nm: float
     gravity_base: tuple = (0.0, 0.0, -9.81)
     wrench_sign: int = 1
+    mass_is_constrained: bool = False
 
     def correct_wrench(self, raw_tool0_wrench):
         """Apply the fitted bias to a fresh GetForce(0) vector; gravity remains."""
@@ -33,6 +34,7 @@ class GripperPayload:
             "gravity_force_base_N": gravity_force.tolist(),
             "weight_N": float(np.linalg.norm(gravity_force)),
             "center_of_mass_tool0_m": self.center_of_mass_m.tolist(),
+            "mass_is_constrained": self.mass_is_constrained,
         }
         Path(path).write_text(json.dumps(result, indent=2, allow_nan=False) + "\n",
                               encoding="utf-8")
@@ -50,7 +52,8 @@ def _vector_reply(reply):
 
 def identify_gripper_payload(dashboard, poses, move_and_wait, *,
                              gravity_base=(0., 0., -9.81), wrench_sign=1,
-                             samples=12, interval_s=0.03):
+                             samples=12, interval_s=0.03,
+                             known_mass_kg=None):
     """Visit taught poses and return mass and CoM relative to tool 0.
 
     move_and_wait(pose) must return only after reaching the pose and settling.
@@ -64,7 +67,12 @@ def identify_gripper_payload(dashboard, poses, move_and_wait, *,
     if gravity.shape != (3,) or not np.isfinite(gravity).all() or np.linalg.norm(gravity) == 0:
         raise ValueError("Invalid base-frame gravity vector")
 
-    force_blocks, torque_blocks, measured = [], [], []
+    if known_mass_kg is not None:
+        known_mass_kg = float(known_mass_kg)
+        if not np.isfinite(known_mass_kg) or known_mass_kg <= 0.0:
+            raise ValueError("Known payload mass must be positive")
+
+    force_blocks, torque_blocks, gravity_vectors, measured = [], [], [], []
     for pose in poses:
         move_and_wait(pose)
         for i in range(samples):
@@ -83,6 +91,7 @@ def identify_gripper_payload(dashboard, poses, move_and_wait, *,
             cross_g = np.array([[0, -z, y], [z, 0, -x], [-y, x, 0]])
             force_blocks.append(np.column_stack((g, np.eye(3))))
             torque_blocks.append(np.column_stack((-cross_g, np.eye(3))))
+            gravity_vectors.append(g)
             measured.append(wrench_sign * _vector_reply(dashboard.GetForce(0)))
 
     wrench = np.asarray(measured)
@@ -97,10 +106,34 @@ def identify_gripper_payload(dashboard, poses, move_and_wait, *,
         rms = np.sqrt(np.mean((matrix @ params - target) ** 2))
         return params, float(rms)
 
-    force, force_rms = fit(force_blocks, wrench[:, :3])
     torque, torque_rms = fit(torque_blocks, wrench[:, 3:])
-    mass = float(force[0])
+    if known_mass_kg is None:
+        force, force_rms = fit(force_blocks, wrench[:, :3])
+        mass = float(force[0])
+        force_bias = force[1:]
+        mass_is_constrained = False
+    else:
+        mass = known_mass_kg
+        force_bias = np.mean(
+            wrench[:, :3] - mass * np.asarray(gravity_vectors),
+            axis=0,
+        )
+        force_residual = (
+            wrench[:, :3]
+            - mass * np.asarray(gravity_vectors)
+            - force_bias
+        )
+        force_rms = float(np.sqrt(np.mean(force_residual**2)))
+        mass_is_constrained = True
     if mass <= 0 or mass * np.linalg.norm(gravity) <= force_rms:
         raise ValueError("Load not resolved: check force sign, compensation and readings")
-    return GripperPayload(mass, torque[:3] / mass, np.r_[force[1:], torque[3:]],
-                          force_rms, torque_rms, tuple(gravity), wrench_sign)
+    return GripperPayload(
+        mass,
+        torque[:3] / mass,
+        np.r_[force_bias, torque[3:]],
+        force_rms,
+        torque_rms,
+        tuple(gravity),
+        wrench_sign,
+        mass_is_constrained,
+    )

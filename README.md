@@ -121,6 +121,31 @@ python3 roundtrip_admittance_test.py \
 `contact` 状态。默认 `--contact-release-after 0`，因此接触后不会自动
 释放，而是保持接触力直到该段结束。
 
+## 多轮负载辨识
+
+`identify_payload_multiround.py` 会保持 TCP 位置不变，在五个腕部姿态
+之间低速运动，每个姿态静止采样，并重复多轮：
+
+```bash
+python3 identify_payload_multiround.py \
+  --known-mass-kg 0.7912 \
+  --rounds 3 \
+  --samples 20 \
+  --angle-deg 20 \
+  --execute
+```
+
+已知总质量时，`--known-mass-kg` 会固定质量，只拟合质心、力零偏和力矩
+零偏。脚本输出各轮的均值与样本标准差，并保存 JSON：
+
+- 质量
+- 质心
+- 六轴零偏
+- 力和力矩拟合残差
+- 姿态集合与采样参数
+
+不传 `--execute` 时只打印姿态计划，不运动。
+
 默认执行方式已经拆成三个独立环节：
 
 ```bash
