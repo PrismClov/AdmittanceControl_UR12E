@@ -18,13 +18,28 @@ class ContactForceController:
         release_after_s=0.0,
         release_time_s=0.50,
         release_complete_force_n=0.50,
+        fixed_user_z=False,
+        max_press_velocity_m_s=None,
+        use_impedance_velocity=False,
+        limit_impedance_z=True,
+        loss_confirm_time_s=1.0,
+        up_kp=None,
     ):
         self.detect_force_n = float(detect_force_n)
         self.target_force_n = float(target_force_n)
         self.kp = float(kp)
+        self.up_kp = self.kp if up_kp is None else float(up_kp)
+        if not np.isfinite(self.up_kp) or self.up_kp < 0.0:
+            raise ValueError("upward gain must be finite and non-negative")
         self.ki = float(ki)
         self.deadband_n = float(deadband_n)
         self.max_velocity_m_s = float(max_velocity_m_s)
+        self.max_press_velocity_m_s = (
+            self.max_velocity_m_s if max_press_velocity_m_s is None
+            else float(max_press_velocity_m_s)
+        )
+        if not np.isfinite(self.max_press_velocity_m_s) or self.max_press_velocity_m_s <= 0:
+            raise ValueError("maximum pressing velocity must be finite and positive")
         self.dt = float(dt)
         self.confirm_time_s = float(confirm_time_s)
         self.max_direction_angle_deg = float(max_direction_angle_deg)
@@ -61,7 +76,14 @@ class ContactForceController:
 
         self.state = "free"
         self.detected_force_n = 0.0
-        self.normal = np.zeros(3)
+        self.limit_impedance_z = limit_impedance_z
+        self.use_impedance_velocity = use_impedance_velocity
+        self.loss_confirm_time_s = float(loss_confirm_time_s)
+        if not np.isfinite(self.loss_confirm_time_s) or self.loss_confirm_time_s <= 0:
+            raise ValueError("loss confirmation time must be finite and positive")
+        self.low_force_time_s = 0.0
+        self.fixed_user_z = fixed_user_z
+        self.normal = np.array([0., 0., 1.]) if fixed_user_z else np.zeros(3)
         self.integral = 0.0
         self.confirmation_time_s = 0.0
         self.contact_time_s = 0.0
@@ -86,15 +108,16 @@ class ContactForceController:
                 self.integral = float(
                     np.clip(
                         self.integral,
-                        -integral_limit,
+                        -self.max_press_velocity_m_s / self.ki,
                         integral_limit,
                     )
                 )
-            normal_velocity = self.kp * force_error + self.ki * self.integral
+            kp = self.up_kp if force_error > 0.0 else self.kp
+            normal_velocity = kp * force_error + self.ki * self.integral
             normal_velocity = float(
                 np.clip(
                     normal_velocity,
-                    -self.max_velocity_m_s,
+                    -self.max_press_velocity_m_s,
                     self.max_velocity_m_s,
                 )
             )
@@ -113,23 +136,25 @@ class ContactForceController:
             raise ValueError("admittance velocity must contain six finite values")
 
         force = wrench[:3]
-        force_norm = float(np.linalg.norm(force))
+        detection_force = float(force[2] if self.fixed_user_z else np.linalg.norm(force))
 
         if self.state == "free":
-            if force_norm < self.detect_force_n:
+            if detection_force < self.detect_force_n:
                 return "free", admittance_velocity.copy(), 0.0
             self.state = "confirming"
-            self.detected_force_n = force_norm
-            self.normal = force / force_norm
+            self.detected_force_n = detection_force
+            if not self.fixed_user_z:
+                self.normal = force / detection_force
             self.confirmation_time_s = 0.0
             self.integral = 0.0
 
         if self.state == "confirming":
-            if force_norm < self.detect_force_n * 0.8:
+            confirm_threshold = self.detect_force_n if self.fixed_user_z else self.detect_force_n * 0.8
+            if detection_force < confirm_threshold:
                 self.state = "free"
                 self.confirmation_time_s = 0.0
                 return "free", admittance_velocity.copy(), 0.0
-            direction = force / force_norm
+            direction = self.normal if self.fixed_user_z else force / detection_force
             alignment = float(np.dot(direction, self.normal))
             minimum_alignment = np.cos(
                 np.deg2rad(self.max_direction_angle_deg)
@@ -150,6 +175,17 @@ class ContactForceController:
 
         normal_force = float(np.dot(force, self.normal))
         if self.state == "contact":
+            if self.fixed_user_z and normal_force < self.release_complete_force_n:
+                self.low_force_time_s += self.dt
+            else:
+                self.low_force_time_s = 0.0
+            if self.low_force_time_s >= self.loss_confirm_time_s:
+                self.low_force_time_s = 0.0
+                self.state = "free"
+                self.integral = 0.0
+                self.confirmation_time_s = 0.0
+                self.contact_time_s = 0.0
+                return self.state, self._tangential_velocity(admittance_velocity), normal_force
             self.contact_time_s += self.dt
             if (
                 self.release_after_s > 0.0
@@ -159,6 +195,12 @@ class ContactForceController:
                 self.release_elapsed_s = 0.0
                 self.release_target_force_n = self.target_force_n
             else:
+                if self.use_impedance_velocity:
+                    velocity = admittance_velocity.copy()
+                    if self.limit_impedance_z:
+                        velocity[2] = np.clip(velocity[2], -self.max_press_velocity_m_s,
+                                              self.max_velocity_m_s)
+                    return self.state, velocity, normal_force
                 velocity = self._tangential_velocity(admittance_velocity)
                 velocity += self._force_velocity(normal_force, self.target_force_n)
                 return self.state, velocity, normal_force

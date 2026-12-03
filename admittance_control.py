@@ -145,10 +145,14 @@ parser.add_argument(
     metavar="X,Y,Z,RX,RY,RZ",
     help="admittance target pose in mm and degrees",
 )
-parser.add_argument(
+contact_activation = parser.add_mutually_exclusive_group()
+contact_activation.add_argument(
+    "--contact-start-ratio", type=float,
+    help="fraction of target force for contact activation (user-z default: 0.4)",
+)
+contact_activation.add_argument(
     "--contact-stop-force",
     type=float,
-    default=5.0,
     help="activate contact force control at this force in N; 0 disables",
 )
 parser.add_argument(
@@ -158,6 +162,7 @@ parser.add_argument(
     help="regulated normal contact force in N",
 )
 parser.add_argument("--contact-kp", type=float, default=0.001)
+parser.add_argument("--contact-up-kp", type=float, help="user-Z PI proportional gain for excess pressure (default: --contact-kp)")
 parser.add_argument("--contact-ki", type=float, default=0.0001)
 parser.add_argument(
     "--contact-force-deadband",
@@ -168,8 +173,14 @@ parser.add_argument(
     "--contact-max-velocity",
     type=float,
     default=0.01,
-    help="maximum contact correction velocity in m/s",
+    help="maximum contact correction velocity in m/s (upward for user-z)",
 )
+parser.add_argument(
+    "--contact-down-max-velocity", type=float,
+    help="user-z downward force correction limit in m/s (default: same as --contact-max-velocity)",
+)
+parser.add_argument("--contact-loss-confirm-time", type=float, default=1.0,
+                    help="continuous low user-Z force duration before contact loss, in seconds")
 parser.add_argument(
     "--contact-confirm-time",
     type=float,
@@ -194,7 +205,46 @@ parser.add_argument(
     default=0.50,
     help="controlled contact force release duration in seconds",
 )
+parser.add_argument(
+    "--contact-axis", choices=("auto", "user-z"), default="auto",
+    help="user-z uses XY admittance and regulates positive user-frame Fz on contact",
+)
+parser.add_argument(
+    "--probe-distance-mm", type=float,
+    help="first settle at target pose, then seek contact along negative user Z "
+         "at up to 2 mm/s over this maximum distance (user-z only)",
+)
+parser.add_argument("--contact-law", choices=("pi", "impedance"), default="pi",
+                    help="impedance uses translational M/D/K and signed force error in user-z contact")
+z_limit_options = parser.add_mutually_exclusive_group()
+z_limit_options.add_argument("--no-contact-z-speed-limit", action="store_true",
+                             help="disable software Z speed caps during impedance contact")
+z_limit_options.add_argument("--use-tcp-z-limit", action="store_true",
+                    help="use the TCP Z velocity limit in both directions during impedance contact")
+parser.add_argument("--no-contact-z-acceleration-limit", action="store_true",
+                    help="disable software Z acceleration limiting during impedance contact")
 args = parser.parse_args()
+if args.no_contact_z_acceleration_limit and args.contact_law != "impedance":
+    parser.error("--no-contact-z-acceleration-limit requires --contact-law impedance")
+if (args.use_tcp_z_limit or args.no_contact_z_speed_limit) and args.contact_law != "impedance":
+    parser.error("Z speed override requires --contact-law impedance")
+impedance_contact = args.contact_law == "impedance"
+if impedance_contact and args.contact_axis != "user-z":
+    parser.error("--contact-law impedance requires --contact-axis user-z")
+fixed_user_z = args.contact_axis == "user-z"
+if args.probe_distance_mm is not None and (
+    not fixed_user_z or not np.isfinite(args.probe_distance_mm) or args.probe_distance_mm <= 0
+):
+    parser.error("--probe-distance-mm requires user-z mode and a finite positive travel")
+if args.contact_start_ratio is not None and not 0 < args.contact_start_ratio <= 1:
+    parser.error("--contact-start-ratio must be in (0, 1]")
+if args.contact_stop_force is None:
+    ratio = args.contact_start_ratio
+    if ratio is None and fixed_user_z:
+        ratio = 0.4
+    args.contact_stop_force = 5.0 if ratio is None else ratio * args.contact_target_force
+if fixed_user_z and (args.target_pose is None or args.contact_stop_force <= 0):
+    parser.error("--contact-axis user-z requires --target-pose and positive --contact-stop-force")
 if args.dt <= 0.0:
     parser.error("--dt must be positive")
 if args.servo_period <= 0.0:
@@ -213,12 +263,22 @@ if args.contact_stop_force < 0.0:
     parser.error("--contact-stop-force must be non-negative")
 if args.contact_target_force <= 0.0:
     parser.error("--contact-target-force must be positive")
+if args.contact_up_kp is not None and (
+    not fixed_user_z or impedance_contact or not np.isfinite(args.contact_up_kp) or args.contact_up_kp < 0
+):
+    parser.error("--contact-up-kp requires user-z PI mode and a finite non-negative gain")
 if args.contact_kp < 0.0 or args.contact_ki < 0.0:
     parser.error("contact gains must be non-negative")
 if args.contact_force_deadband < 0.0:
     parser.error("--contact-force-deadband must be non-negative")
+if args.contact_down_max_velocity is not None and (
+    not fixed_user_z or not np.isfinite(args.contact_down_max_velocity) or args.contact_down_max_velocity <= 0
+):
+    parser.error("--contact-down-max-velocity requires user-z and a finite positive speed")
 if args.contact_max_velocity <= 0.0:
     parser.error("--contact-max-velocity must be positive")
+if not np.isfinite(args.contact_loss_confirm_time) or args.contact_loss_confirm_time <= 0:
+    parser.error("--contact-loss-confirm-time must be finite and positive")
 if args.contact_confirm_time <= 0.0:
     parser.error("--contact-confirm-time must be positive")
 if not 0.0 < args.contact_direction_angle < 90.0:
@@ -478,14 +538,24 @@ motion_limiter = CartesianVelocityAccelerationLimiter(
 )
 contact_monitor = (
     ContactForceController(
+        fixed_user_z=fixed_user_z,
+        use_impedance_velocity=impedance_contact,
+        limit_impedance_z=not args.no_contact_z_speed_limit,
         detect_force_n=args.contact_stop_force,
         target_force_n=args.contact_target_force,
         kp=args.contact_kp,
+        up_kp=args.contact_up_kp,
         ki=args.contact_ki,
         deadband_n=args.contact_force_deadband,
-        max_velocity_m_s=args.contact_max_velocity,
+        max_velocity_m_s=tcp_max_velocity[2] if args.use_tcp_z_limit else args.contact_max_velocity,
+        max_press_velocity_m_s=(
+            tcp_max_velocity[2] if args.use_tcp_z_limit else
+            min(args.contact_down_max_velocity or args.contact_max_velocity, tcp_max_velocity[2])
+            if fixed_user_z else None
+        ),
         dt=dt,
         confirm_time_s=args.contact_confirm_time,
+        loss_confirm_time_s=args.contact_loss_confirm_time,
         max_direction_angle_deg=args.contact_direction_angle,
         release_after_s=args.contact_release_after,
         release_time_s=args.contact_release_time,
@@ -564,6 +634,13 @@ def admittance_control(M, D, K, dt, x, dx, F_ext):
     )
     e_F = continuous_deadband(e_F_raw, Deadband)
 
+    if impedance_contact and contact_monitor.state == "contact":
+        e_F_raw[2] += args.contact_target_force
+        e_F[:3] = e_F_raw[:3]
+    if fixed_user_z:
+        # Free translation uses admittance. In contact the monitor replaces Z.
+        e_F[3:] = 0.0
+
     for i in range(6):
         ddx_c[i] = (D[i] * de[i] + K[i] * e[i] - e_F[i]) / M[i] + ddx_d[i]
         dx_c[i] = dx[i] + ddx_c[i] * dt
@@ -611,6 +688,8 @@ previous_metric_velocity = None
 previous_metric_acceleration = None
 previous_metric_time = None
 contact_notice_printed = False
+probe_phase = "position" if args.probe_distance_mm is not None else None
+settled_since = None
 try:
     while args.duration == 0.0 or time.monotonic() - started < args.duration:
         loop_start = time.monotonic()
@@ -648,7 +727,8 @@ try:
         dx = speed_filter.update(dx_raw)
         filtered_force = F_ext_filter.update(read_force(packet))
         F_ext = filtered_force - F_ext_comp
-        ExternalForceComp(filtered_force, dx_raw)
+        if not fixed_user_z:
+            ExternalForceComp(filtered_force, dx_raw)
         (
             _,
             a_admittance_raw,
@@ -664,7 +744,30 @@ try:
             dx,
             F_ext,
         )
-        if contact_monitor is not None:
+        if probe_phase == "position":
+            if np.linalg.norm(F_ext[:3]) >= args.contact_stop_force:
+                raise RuntimeError("Unexpected force before reaching pre-contact pose")
+            angle_error = (R.from_rotvec(x_d[3:]) * R.from_rotvec(x[3:]).inv()).magnitude()
+            settled = (
+                np.linalg.norm(x[:3] - x_d[:3]) <= 0.001
+                and angle_error <= np.deg2rad(1)
+                and np.linalg.norm(dx_raw[:3]) <= 0.002
+                and np.linalg.norm(dx_raw[3:]) <= np.deg2rad(2)
+            )
+            if not settled:
+                settled_since = None
+            elif settled_since is None:
+                settled_since = packet_received_at
+            elif packet_received_at - settled_since >= 0.2:
+                probe_phase = "seek"
+                probe_floor = x[2] - args.probe_distance_mm / 1000
+                probe_started = packet_received_at
+                print("\nPre-contact pose reached: seeking contact along negative user Z")
+        if probe_phase == "seek":
+            if x[2] <= probe_floor or packet_received_at - probe_started > args.probe_distance_mm / 2 + 5:
+                raise RuntimeError("Probe ended before stable contact")
+            v_admittance_raw[2] = -min(0.002, (x[2] - probe_floor) / control_dt)
+        if contact_monitor is not None and probe_phase != "position":
             contact_state, contact_velocity, contact_force = (
                 contact_monitor.update(F_ext, v_admittance_raw)
             )
@@ -673,6 +776,10 @@ try:
             contact_velocity = v_admittance_raw
             contact_force = 0.0
         contact_hold = contact_state != "free"
+        if fixed_user_z and contact_state == "free" and contact_notice_printed:
+            x_d[2] = target_values[2] / 1000.0
+            contact_notice_printed = False
+            print("\nZ contact lost: returning to translational admittance at the commanded Z reference")
         if (
             contact_state in ("contact", "release")
             and not contact_notice_printed
@@ -682,11 +789,17 @@ try:
                 f"force={contact_monitor.detected_force_n:.3f} N, "
                 f"target={args.contact_target_force:.3f} N"
             )
+            if impedance_contact and probe_phase == "seek":
+                # The pre-contact waypoint is above the surface.
+                x_d[2] = x[2]
             contact_notice_printed = True
-        requested_velocity = (
-            contact_velocity if contact_hold else v_admittance_raw
+            probe_phase = None
+        requested_velocity = contact_velocity
+        v_admittance_limited = motion_limiter.update(
+            requested_velocity,
+            uncapped_z=args.no_contact_z_speed_limit and contact_state == "contact",
+            uncapped_z_acceleration=args.no_contact_z_acceleration_limit and contact_state == "contact",
         )
-        v_admittance_limited = motion_limiter.update(requested_velocity)
         a_admittance_limited = motion_limiter.last_acceleration
         x_c = integrate_velocity(x, v_admittance_limited, control_dt)
         filtered_target = target_filter.update(x_c)

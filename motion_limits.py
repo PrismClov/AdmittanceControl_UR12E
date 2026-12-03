@@ -56,16 +56,21 @@ class CartesianVelocityAccelerationLimiter:
             raise ValueError(f"{name} values must be finite")
         return array
 
-    def update(self, desired_velocity):
+    def update(self, desired_velocity, *, uncapped_z=False, uncapped_z_acceleration=False):
         desired = self._six_axis_array(desired_velocity, "desired_velocity")
         previous_velocity = self.last_velocity.copy()
         limited = np.clip(desired, -self.max_velocity, self.max_velocity)
+        if uncapped_z:
+            limited[2] = desired[2]
         max_delta = self.max_acceleration * self.dt
+        z_velocity = limited[2]
         limited = self.last_velocity + np.clip(
             limited - self.last_velocity,
             -max_delta,
             max_delta,
         )
+        if uncapped_z_acceleration:
+            limited[2] = z_velocity
         self.last_velocity = limited.copy()
         self.last_acceleration = (limited - previous_velocity) / self.dt
         return limited
